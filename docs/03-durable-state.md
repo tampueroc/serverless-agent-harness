@@ -100,6 +100,51 @@ flowchart LR
 This keeps the log *queryable* (small, structured, fast) while the heavy bytes
 live where bytes belong.
 
+## DynamoDB constraints, and how the design responds
+
+"Derive context from the log every step" sounds expensive until you see it
+through DynamoDB's limits. The naive version — re-read the *whole* transcript
+each step — doesn't survive them. The constraints are exactly what force the
+design into its correct shape:
+
+| Constraint | Value | Why it matters here |
+|---|---|---|
+| **Item size** | 400 KB hard cap | A long `tool/result` or `assistant/message` can't be one event item |
+| **Query return** | 1 MB, then paginate | Deriving a long history isn't one cheap call |
+| **Read cost** | 1 RCU ≈ 4 KB (strongly consistent) | Re-reading a 100 KB history ≈ 25 RCU *per step* |
+| **Per-partition throughput** | ~3 000 RCU/s per partition | One very active session = one hot partition |
+| **Consistency** | strong reads supported (2× cost) | You *want* strong reads so the just-appended result is visible |
+
+And the responses:
+
+- **Store pointers, not bytes.** Covered above: big payloads go to S3, the
+  event keeps metadata + key, so items stay small and queryable.
+- **Bound the window — never derive the whole transcript.** "Derive history"
+  is a Query *with a limit* (the last N events, or a summarized prefix). This
+  is what the harness's compaction does: once context is too large it is
+  summarized, and older events stop being re-read. Cost stays flat instead of
+  growing with conversation length.
+- **Read the tail strongly, under a single writer.** The driver appends
+  `tool/result` (conditional write), re-enters, and strongly reads the tail it
+  just wrote — no eventual-consistency race, and the 2× cost applies only to
+  the tail you care about.
+- **Cache the projection if you need to.** The log stays the source of truth,
+  but a warm Lambda execution context — or a small per-turn history item — can
+  hold the derived message list and append only the delta. The cache is
+  disposable.
+
+Ignored, these bite as 400 KB write errors, paginated multi-query derives and
+linearly-growing RCU on long chats, or a throttled hot partition. Honoured,
+"re-read the log every step" is really "read a small, bounded, pointer-based
+projection" — which is cheap.
+
+```mermaid
+flowchart LR
+  D[("DynamoDB log — small, bounded")] -->|"Query last N events"| C["derive context"]
+  S[("S3 — big payloads")] -->|"resolve pointer when needed"| C
+  C -->|"request"| M["LLM"]
+```
+
 ## Single-writer concurrency
 
 The harness serializes steps within a turn. Serverless has no resident driver to
