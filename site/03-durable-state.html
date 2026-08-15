@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3. The durable state plane · Serverless Agent Harness</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="nav-link" href="index.html">← Contents</a>
+  <div class="brand">
+    <span>Serverless Agent Harness</span>
+    <h1>3. The durable state plane</h1>
+  </div>
+  <span class="count">3/6</span>
+</header>
+<main>
+<p>The state plane is the heart of the argument. Get this right and the rest of
+the guide follows; get it wrong and the loop becomes a distributed hazard.</p>
+<h2>The session log is the source of truth</h2>
+<p>Everything the model sees, and everything the model said, is an <strong>event</strong>
+appended to a log. There are no other stores of &quot;what happened.&quot;</p>
+<pre><code>SessionEvent:
+  sessionId   — partition key
+  seq         — sort key (monotonic per session)
+  type        — user/message | assistant/message | assistant/chunk
+              | tool/call | tool/result | turn/start | turn/end | step/* ...
+  payload     — the content
+  sourceSeqs  — the seq numbers this event was derived from
+</code></pre>
+<p>DynamoDB gives us exactly the properties we need:</p>
+<ul>
+<li><strong>Append-only</strong> — enforced by the app: you only ever <code>PutItem</code> with a new,
+strictly increasing <code>seq</code>. There is no update path in the write API.</li>
+<li><strong>Ordered</strong> — the sort key preserves per-session order for free.</li>
+<li><strong>Replayable</strong> — &quot;derive model history&quot; is just a <code>Query</code> over the sort key
+with a limit.</li>
+<li><strong>Durable</strong> — the log survives the compute, by construction.</li>
+</ul>
+<pre class="mermaid">flowchart LR
+  W["write event"] --&gt; C{"conditional write\nnew seq, no conflict"}
+  C --&gt;|"ok"| L[("log")]
+  C --&gt;|"conflict"| X["abort — invariant violated"]
+  L --&gt;|"Query (sessionId, seq range)"| R["derive history"]</pre>
+<h2>The invariant: model-visible means logged</h2>
+<p>The single most important rule in an agent harness:</p>
+<blockquote>
+<p><strong>Anything that reaches a model request must be reconstructable from the log.</strong></p>
+</blockquote>
+<p>If a message isn&#39;t in the log, the model never saw it. If it is in the log, it
+can be replayed, audited, resumed, and forked.</p>
+<p>On a VM, this is a discipline you <em>hope</em> code follows. On AWS, it&#39;s a
+<strong>conditional write that can fail</strong>:</p>
+<pre><code>before calling the model:
+  PutItem(step/start, seq=N)
+    ConditionExpression: attribute_not_exists(seq)
+  if the write fails: abort — do not call the model
+</code></pre>
+<p>You physically cannot reach the model without first having written the event
+that reconstructs the request. This turns a runtime invariant into a storage
+guarantee. It&#39;s the serverless version of the deepseek-harness rule
+&quot;model-visible means logged,&quot; and it&#39;s <em>stronger</em> here because the database
+enforces it.</p>
+<h2>Broadcasting from the log</h2>
+<p>Clients (SDKs, UIs) need to observe events as they happen. DynamoDB Streams
+turns every append into a record, and EventBridge fans it out:</p>
+<pre class="mermaid">flowchart LR
+  L[("Session log")] --&gt;|"append"| DS["DynamoDB Streams"]
+  DS --&gt;|"record per event"| EB["EventBridge"]
+  EB --&gt; A["SDK listener"]
+  EB --&gt; B["UI / WebSocket"]
+  EB --&gt; C["telemetry"]</pre>
+<ul>
+<li><strong>One writer, many readers.</strong> The driver is the only writer; everyone else
+subscribes.</li>
+<li><strong>Replay = re-read.</strong> To rebuild a transcript, you <code>Query</code> the table — you
+don&#39;t need to have been online for the stream.</li>
+<li><strong>Events are the API.</strong> Listeners never call the driver for state; they read
+the log.</li>
+</ul>
+<h2>S3 for the big stuff</h2>
+<p>DynamoDB items have a 400 KB limit. Tool results, files, and long content
+exceed that. The rule:</p>
+<ul>
+<li><strong>DynamoDB</strong> stores the event (type, metadata, <code>sourceSeqs</code>, timestamps) and
+a pointer to the payload.</li>
+<li><strong>S3</strong> stores the bytes, versioned and immutable.</li>
+</ul>
+<pre class="mermaid">flowchart LR
+  E["tool/result event"] --&gt;|"metadata + s3 key"| D[("DynamoDB")]
+  E --&gt;|"payload bytes"| S[("S3")]
+  D --&gt;|"pointer"| S</pre>
+<p>This keeps the log <em>queryable</em> (small, structured, fast) while the heavy bytes
+live where bytes belong.</p>
+<h2>Single-writer concurrency</h2>
+<p>The harness serializes steps within a turn. Serverless has no resident driver to
+do that, so we enforce it with <strong>optimistic locking</strong>:</p>
+<ul>
+<li>Each turn has a <code>turnId</code> and a monotonically increasing step counter.</li>
+<li>Before the driver performs a transition, it does a conditional write that
+asserts the expected current <code>seq</code>.</li>
+<li>If another invocation raced ahead, the conditional write fails and the loser
+re-reads the log and recomputes.</li>
+</ul>
+<p>This is exactly how you&#39;d coordinate any distributed job processor. The &quot;driver&quot;
+is a <em>logical</em> single writer, even though its invocations are ephemeral and
+may even run concurrently.</p>
+<h3>AWS takeaway</h3>
+<blockquote>
+<p>Model your harness state the way you&#39;d model any event-sourced system on
+DynamoDB: partition by session, order by sequence, append only, and fan out
+with Streams. The agent-specific twist is the invariant — write the request
+<em>before</em> the model call, and let a failed conditional write be your safety
+net instead of hoping the code remembers to log.</p>
+</blockquote>
+
+
+  <nav class="pager" aria-label="chapter navigation">
+    <span><a href="02-aws-mapping.html">← Mapping to AWS</a></span>
+    <span class="next"><a href="04-the-driver.html">The driver →</a></span>
+  </nav>
+</main>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: 'neutral',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+  });
+  mermaid.run({ querySelector: 'pre.mermaid' });
+</script>
+<script src="site.js"></script>
+</body>
+</html>

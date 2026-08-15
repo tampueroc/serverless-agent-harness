@@ -1,0 +1,12 @@
+{
+  "name": "serverless-agent-harness",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A visual guide for AWS-first developers: the agentic loop without a VM.",
+  "scripts": {
+    "build:site": "node tools/build-site.js"
+  },
+  "devDependencies": {
+    "marked": "^12.0.0"
+  }
+}

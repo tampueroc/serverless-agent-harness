@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4. The driver, without a VM · Serverless Agent Harness</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="nav-link" href="index.html">← Contents</a>
+  <div class="brand">
+    <span>Serverless Agent Harness</span>
+    <h1>4. The driver, without a VM</h1>
+  </div>
+  <span class="count">4/6</span>
+</header>
+<main>
+<p>This is the page where the thesis lives or dies. The driver is the loop&#39;s
+conductor: it claims input, assembles context, calls the model, dispatches
+tools, and decides what&#39;s next. On a VM it&#39;s a <code>while</code> loop with a socket. Here
+it&#39;s a <strong>re-entrant Lambda</strong>.</p>
+<h2>Re-entrancy: the loop is advanced by events, not a thread</h2>
+<p>A re-entrant function is one that can be called again safely, with no reliance
+on state from the previous call. That&#39;s exactly what the driver is:</p>
+<pre class="mermaid">sequenceDiagram
+  participant U as User/SDK
+  participant Q as SQS (wake)
+  participant D as Lambda Driver
+  participant L as DynamoDB (log)
+  participant M as LLM
+  participant T as Tool workers
+
+  U-&gt;&gt;L: enqueue input (inbox)
+  L--&gt;&gt;Q: enqueue wake-up
+  Q-&gt;&gt;D: trigger — "something to do"
+  D-&gt;&gt;L: claim input (conditional write)
+  D-&gt;&gt;L: append step/start + user/message
+  D-&gt;&gt;M: model request (streaming chunks)
+  M--&gt;&gt;D: chunks
+  D-&gt;&gt;L: append assistant/message
+  D-&gt;&gt;T: dispatch tools
+  T-&gt;&gt;L: append tool/result (+ S3)
+  D-&gt;&gt;Q: enqueue next wake-up
+  Note over D: exit — holds nothing
+  Q-&gt;&gt;D: trigger — "tool results done"
+  D-&gt;&gt;L: append step/end</pre>
+<p>Each invocation does <strong>one transition</strong>, writes the outcome, schedules the next
+wake-up, and exits. The driver&#39;s memory between invocations is the log — not a
+local variable.</p>
+
+<div class="stepper" aria-label="Advanced by events, not a thread">
+  <div class="stepper-track"><div class="step active" data-title="Wake" data-desc="SQS delivers "something to do"; the driver Lambda starts cold."><span class="step-num">1</span><span class="step-label">Wake</span></div><div class="step-arrow">→</div><div class="step" data-title="Read" data-desc="The driver reads the log and the inbox: next_step(log, inbox)."><span class="step-num">2</span><span class="step-label">Read</span></div><div class="step-arrow">→</div><div class="step" data-title="Transition" data-desc="One action: claim the input, call the model, or dispatch tools."><span class="step-num">3</span><span class="step-label">Transition</span></div><div class="step-arrow">→</div><div class="step" data-title="Write" data-desc="The outcome is appended to the log (a conditional write)."><span class="step-num">4</span><span class="step-label">Write</span></div><div class="step-arrow">→</div><div class="step" data-title="Exit" data-desc="The Lambda returns. No RAM, no thread, no socket survives."><span class="step-num">5</span><span class="step-label">Exit</span></div><div class="step-arrow">→</div><div class="step" data-title="Re-enter" data-desc="The next completion enqueues the next wake-up. Repeat."><span class="step-num">6</span><span class="step-label">Re-enter</span></div></div>
+  <p class="stepper-caption"><b>1 — Wake.</b> SQS delivers "something to do"; the driver Lambda starts cold.</p>
+  <div class="stepper-controls">
+    <button type="button" class="stepper-play">▶ play</button>
+    <button type="button" class="stepper-prev" aria-label="Previous step">←</button>
+    <button type="button" class="stepper-next" aria-label="Next step">→</button>
+    <span class="stepper-progress">1 / 6</span>
+  </div>
+</div>
+
+<h2><code>next_step</code> is a pure function</h2>
+<p>The driver&#39;s decision logic is literally:</p>
+<pre><code class="language-python">def next_step(log, inbox):
+    if pending_tools(log):          return dispatch_tools(log)
+    if inbox.has_pending():         return claim_and_assemble(inbox, log)
+    return None                     # idle — turn ends
+</code></pre>
+<p>A pure function of two inputs. Pure functions are trivially testable,
+trivially resumable, and trivially parallelizable. The VM version buries this
+function inside a process&#39;s control flow; the serverless version makes it <em>the
+only</em> thing that runs.</p>
+<h2>Wake-ups: the signal plane</h2>
+<p>Something has to invoke the driver. Two triggers, both disposable:</p>
+<ol>
+<li><strong>SQS queue</strong> — an explicit &quot;there&#39;s work&quot; message, enqueued by clients, tool
+workers, or the driver itself (to re-enter after a tool finishes).</li>
+<li><strong>DynamoDB Streams</strong> — a log/inbox append fires a stream record, which can
+trigger the driver directly.</li>
+</ol>
+<pre class="mermaid">flowchart LR
+  CLIENT["client enqueues"] --&gt; WAKE[("SQS wake queue")]
+  TOOL["tool finishes"] --&gt; WAKE
+  DRIVER["driver re-enters"] --&gt; WAKE
+  WAKE --&gt;|"trigger"| L["Lambda Driver"]
+  LOG[("log / inbox")] --&gt;|"stream record"| L</pre>
+<p>If the queue is empty, the driver simply isn&#39;t running. <strong>Idle is free</strong> — there
+is no VM burning money waiting for the next message.</p>
+<h2>Claim semantics: SQS alone isn&#39;t enough</h2>
+<p>A naive approach uses SQS directly as the inbox. It almost works, but the
+agent loop needs three-phase claim semantics that SQS doesn&#39;t provide:</p>
+<table>
+<thead>
+<tr>
+<th>Need</th>
+<th>SQS gives you</th>
+<th>What the loop needs</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>&quot;there&#39;s work&quot;</td>
+<td>✅ message visible</td>
+<td>✅ same</td>
+</tr>
+<tr>
+<td>&quot;hide it while I work&quot;</td>
+<td>✅ visibility timeout</td>
+<td>✅ same</td>
+</tr>
+<tr>
+<td>&quot;authoritatively reject or rewrite before the model sees it&quot;</td>
+<td>❌ no such thing</td>
+<td>✅ <code>pre-step</code> decides</td>
+</tr>
+</tbody></table>
+<p>The harness&#39;s <code>pre-step</code> hook can <em>reject</em> input (turn closes, no step spent) or
+<em>rewrite</em> it (injected context, steering). SQS&#39;s only notion is &quot;hide, then
+re-deliver.&quot;</p>
+<p>So the inbox lives in <strong>DynamoDB</strong>, and SQS is demoted to a wake-up signal:</p>
+<pre><code>claim(messageId):
+  UpdateItem(inbox[messageId])
+    SET status = &quot;claimed&quot;
+    ConditionExpression: status = &quot;pending&quot;
+  -&gt; success = we own it (then pre-step may reject/enter)
+  -&gt; failure = someone else claimed it
+</code></pre>
+<p>The authoritative reject/enter decision is a <strong>conditional write</strong>, which is
+atomic and observable — exactly the semantics SQS lacks.</p>
+<h2>Hooks as a waterfall in one function</h2>
+<p>The harness composes <code>pre-step</code>, <code>request</code>, and <code>stream</code> as <em>waterfalls</em>:
+ordered listeners that each call <code>next()</code> to delegate to the next.</p>
+<p>In Lambda this is just an ordered list iterated inside one invocation:</p>
+<pre><code class="language-python">def waterfall(ctx, handlers, initial):
+    acc = initial
+    for h in handlers:
+        acc = h(acc)          # each handler may rewrite or reject
+        if acc.rejected:
+            return acc
+    return acc
+</code></pre>
+<p>One function, zero infrastructure. The &quot;plugin system&quot; is a configuration row
+listing handler ARNs, not a process-local registry. If a plugin needs to be
+replaced, you point the list at a different ARN — no redeploy of the loop.</p>
+<h2>When Step Functions is the right alternative</h2>
+<p>Everything above assumes a <strong>re-entrant Lambda</strong> as the driver. There&#39;s a
+respectable alternative: express the turn/step state machine directly as an
+<strong>AWS Step Functions</strong> workflow.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Re-entrant Lambda</th>
+<th>Step Functions</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Loop host</td>
+<td>SQS + DynamoDB</td>
+<td>the workflow state</td>
+</tr>
+<tr>
+<td>State</td>
+<td>the log</td>
+<td>the execution + the log</td>
+</tr>
+<tr>
+<td>Best for</td>
+<td>high-volume, uniform steps</td>
+<td>complex branching, retries, observability</td>
+</tr>
+<tr>
+<td>Long model calls</td>
+<td>async polling needed</td>
+<td>built-in wait/timers</td>
+</tr>
+<tr>
+<td>Mental model</td>
+<td>&quot;events + log&quot;</td>
+<td>&quot;state machine&quot;</td>
+</tr>
+</tbody></table>
+<p>Both are serverless. Both satisfy the thesis. The re-entrant Lambda is the
+more radical claim (no workflow engine either); Step Functions is the more
+operationally comfortable one. The guide shows the Lambda version because it
+proves the strongest form of the argument — if the loop is just a log and a
+function, there&#39;s nothing left that <em>could</em> need a VM.</p>
+<h3>AWS takeaway</h3>
+<blockquote>
+<p>You&#39;ve already built &quot;SQS + Lambda + DynamoDB&quot; pipelines a hundred times. The
+driver is that pipeline, with one extra discipline: every invocation ends by
+writing the next event and enqueuing the next wake-up. The loop is a
+convention, not a process. No resident anything — no VM, no <code>while true</code>, no
+socket — just a function of the log.</p>
+</blockquote>
+
+
+  <nav class="pager" aria-label="chapter navigation">
+    <span><a href="03-durable-state.html">← Durable state</a></span>
+    <span class="next"><a href="05-tools-and-sandbox.html">Tools &amp; sandbox →</a></span>
+  </nav>
+</main>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: 'neutral',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+  });
+  mermaid.run({ querySelector: 'pre.mermaid' });
+</script>
+<script src="site.js"></script>
+</body>
+</html>

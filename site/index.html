@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Serverless Agent Harness · Serverless Agent Harness</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="nav-link" href="index.html">← Contents</a>
+  <div class="brand">
+    <span>A visual guide for AWS-first developers</span>
+    <h1>Serverless Agent Harness</h1>
+  </div>
+  <span class="count"></span>
+</header>
+<main>
+<p><strong>A visual guide for AWS-first developers.</strong></p>
+<h2>The thesis</h2>
+<blockquote>
+<p><strong>The core of an agentic loop does not require a VM.</strong></p>
+<p>An agent loop is a finite state machine whose entire state lives in an
+append-only event log. A VM is just one way to run the <em>execution</em> — the
+model calls and tool runs — and those are the most naturally stateless
+parts of the whole system.</p>
+<p>Split <strong>state</strong> from <strong>execution</strong>, and the harness becomes serverless:
+<strong>DynamoDB</strong> for the log, <strong>SQS + DynamoDB Streams</strong> for the wake-ups,
+<strong>Lambda</strong> for the steps, <strong>S3</strong> for the artifacts.</p>
+</blockquote>
+<p>If you&#39;ve built an agent harness before, you were probably told it needs a
+long-lived process: a driver loop holding everything in RAM, an inbox it owns,
+an event bus it runs. This guide argues the opposite — the loop is <em>safer and
+simpler</em> when its state lives in a database and each step is a short-lived
+function.</p>
+<h2>The one diagram that matters</h2>
+<p>Every agent harness, however it&#39;s packaged, decomposes into three planes.
+A VM conflation happens when you run all three in one process:</p>
+<pre class="mermaid">flowchart TB
+  subgraph CLIENTS["Clients"]
+    UI["SDK / UI"]
+  end
+
+  subgraph SIGNAL["Signal plane — wake-ups, not truth"]
+    INBOX[("DynamoDB — Inbox")]
+    WAKE[("SQS — Wake queue")]
+    STREAM["DynamoDB Streams"]
+    EB["EventBridge"]
+  end
+
+  subgraph COMPUTE["Compute plane — ephemeral, stateless"]
+    DRIVER["Lambda — Driver (next_step)"]
+    HOOKS["Lambda — Hook waterfalls"]
+    TOOLS["Lambda — Tool workers"]
+  end
+
+  subgraph STATE["State plane — the truth"]
+    LOG[("DynamoDB — Session log")]
+    S3[("S3 — Artifacts")]
+  end
+
+  subgraph EXTERNAL["External / swappable"]
+    MODEL["LLM provider"]
+    SANDBOX["Fargate sandbox (fs / shell)"]
+  end
+
+  UI --&gt;|"enqueue input"| INBOX
+  INBOX --&gt; STREAM
+  STREAM --&gt;|"trigger"| DRIVER
+  WAKE --&gt;|"trigger"| DRIVER
+  DRIVER --&gt;|"read / append"| LOG
+  DRIVER --&gt; HOOKS
+  DRIVER --&gt;|"request"| MODEL
+  DRIVER --&gt;|"dispatch"| TOOLS
+  TOOLS --&gt;|"results"| S3
+  TOOLS --&gt;|"append events"| LOG
+  DRIVER --&gt;|"next wake-up"| WAKE
+  DRIVER --&gt; SANDBOX
+  LOG --&gt; STREAM
+  LOG --&gt;|"broadcast"| EB
+  EB --&gt;|"session/event"| UI</pre>
+<ul>
+<li><strong>State plane</strong> — the append-only log. If it isn&#39;t written here, the model
+never saw it.</li>
+<li><strong>Signal plane</strong> — &quot;something needs work.&quot; Queues and streams, deliberately
+disposable.</li>
+<li><strong>Compute plane</strong> — functions that read the log, do one transition, write the
+log, and exit.</li>
+</ul>
+<p>A VM forces all three into one memory space. Serverless lets each plane scale,
+fail, and recover independently.</p>
+
+<div class="stepper" aria-label="The loop, in seven steps">
+  <div class="stepper-track"><div class="step active" data-title="Input arrives" data-desc="A message is queued in the inbox. Nothing is running yet."><span class="step-num">1</span><span class="step-label">Input arrives</span></div><div class="step-arrow">→</div><div class="step" data-title="Claim" data-desc="The driver claims the next input with a conditional write."><span class="step-num">2</span><span class="step-label">Claim</span></div><div class="step-arrow">→</div><div class="step" data-title="Assemble" data-desc="Prompt sections + tool schemas + history, derived from the log."><span class="step-num">3</span><span class="step-label">Assemble</span></div><div class="step-arrow">→</div><div class="step" data-title="Pre-step" data-desc="Hooks may rewrite or reject; a rejection is still logged."><span class="step-num">4</span><span class="step-label">Pre-step</span></div><div class="step-arrow">→</div><div class="step" data-title="Model call" data-desc="The request is written to the log, then the model streams chunks."><span class="step-num">5</span><span class="step-label">Model call</span></div><div class="step-arrow">→</div><div class="step" data-title="Tools" data-desc="Ordered pre → concurrent execute → ordered post; results appended."><span class="step-num">6</span><span class="step-label">Tools</span></div><div class="step-arrow">→</div><div class="step" data-title="Next" data-desc="Tools owe another request, or the next input wakes the loop again."><span class="step-num">7</span><span class="step-label">Next</span></div></div>
+  <p class="stepper-caption"><b>1 — Input arrives.</b> A message is queued in the inbox. Nothing is running yet.</p>
+  <div class="stepper-controls">
+    <button type="button" class="stepper-play">▶ play</button>
+    <button type="button" class="stepper-prev" aria-label="Previous step">←</button>
+    <button type="button" class="stepper-next" aria-label="Next step">→</button>
+    <span class="stepper-progress">1 / 7</span>
+  </div>
+</div>
+
+<h2>TL;DR</h2>
+<ul>
+<li>The loop is <code>next_step(log, inbox) -&gt; action</code>. It is a <strong>pure function</strong> of
+the log plus pending input.</li>
+<li>The loop&#39;s memory is <strong>DynamoDB</strong>, not RAM. A Lambda invocation reads the
+log, advances the state machine one step, appends events, and dies.</li>
+<li>The driver is <strong>re-entrant</strong>: every completion enqueues the next wake-up, so
+the loop is advanced by events, not by a thread.</li>
+<li>&quot;Model-visible means logged&quot; becomes a <strong>DynamoDB conditional write</strong> — you
+write the request <em>before</em> calling the model, and abort on conflict.</li>
+<li>The one part that genuinely wants a VM — filesystem/shell sandboxing — is a
+<strong>swappable seam</strong>, not the loop core. Point it at Fargate; the loop never
+notices.</li>
+</ul>
+<blockquote>
+<p><strong>The comfort zone.</strong> If your harness loops around <em>decisions, API requests,
+and light data crunching</em> — query a table, join a few small tables, transform
+a document in memory — this setup is <strong>more than enough</strong>. You need no Step
+Functions, no Fargate, no VM for that. Lambda, DynamoDB, SQS, and S3 cover it
+with room to spare. The trade-offs only bite when you leave this zone.</p>
+</blockquote>
+<h2>Contents</h2>
+<ol>
+<li><a href="01-the-loop.html">The loop, distilled</a> — why it&#39;s just a state machine + a log.</li>
+<li><a href="02-aws-mapping.html">Mapping to AWS</a> — service mapping and the reference architecture.</li>
+<li><a href="03-durable-state.html">The durable state plane</a> — the session log in DynamoDB and the invariants it enforces.</li>
+<li><a href="04-the-driver.html">The driver, without a VM</a> — the re-entrant Lambda and claim semantics.</li>
+<li><a href="05-tools-and-sandbox.html">Tools and the sandbox boundary</a> — tool execution, S3 results, and the Fargate seam.</li>
+<li><a href="06-tradeoffs.html">Where serverless strains</a> — an honest boundary, failure modes, and when to reconsider.</li>
+</ol>
+<h2>How to read this guide</h2>
+<p>Read it in order. Each page ends with an <strong>&quot;AWS takeaway&quot;</strong> that restates the
+idea in the language of the services you already know.</p>
+<p>The diagrams are <a href="https://mermaid.js.org/">Mermaid</a> and render natively on
+GitHub — no build step. If you want them locally, any Mermaid renderer works.</p>
+<p>A static HTML version of this guide lives in <code>site/</code> — build it with
+<code>npm run build:site</code>, then open <code>site/index.html</code>.</p>
+<blockquote>
+<p><strong>Scope note:</strong> this guide is about the <em>harness</em> — the loop that decides
+what to say and when to call tools. It is <strong>not</strong> about model inference,
+RAG indexing, vector stores, or training. Those are separate, and mostly
+already serverless on AWS.</p>
+</blockquote>
+
+
+  <nav class="pager" aria-label="chapter navigation">
+    <span></span>
+    <span class="next"><a href="01-the-loop.html">Start reading →</a></span>
+  </nav>
+</main>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: 'neutral',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+  });
+  mermaid.run({ querySelector: 'pre.mermaid' });
+</script>
+<script src="site.js"></script>
+</body>
+</html>

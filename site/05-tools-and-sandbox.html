@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5. Tools and the sandbox boundary · Serverless Agent Harness</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="nav-link" href="index.html">← Contents</a>
+  <div class="brand">
+    <span>Serverless Agent Harness</span>
+    <h1>5. Tools and the sandbox boundary</h1>
+  </div>
+  <span class="count">5/6</span>
+</header>
+<main>
+<p>Tool execution is the part of the loop that <em>does things</em> — run shell, read
+files, query APIs. It&#39;s also the part most people assume forces you back onto a
+VM. It doesn&#39;t. But it <em>does</em> contain the one honest boundary of the thesis.</p>
+<h2>The tool pipeline</h2>
+<p>The harness runs tools in three phases:</p>
+<pre><code>tool/call* -&gt; pre-execute (ordered) -&gt; execute (concurrent) -&gt; post-execute (ordered) -&gt; tool/result*
+</code></pre>
+<ul>
+<li><strong>pre</strong> and <strong>post</strong> are <em>ordered</em> — they need to happen in sequence.</li>
+<li><strong>execute</strong> is <em>concurrent</em> — independent tool calls run in parallel.</li>
+</ul>
+<p>This maps cleanly:</p>
+<pre class="mermaid">flowchart LR
+  D["Driver"] --&gt;|"tool/call events"| PRE["Lambda — ordered pre"]
+  PRE --&gt; Q[("SQS — Tool queue")]
+  Q --&gt; W1["Lambda worker"]
+  Q --&gt; W2["Lambda worker"]
+  Q --&gt; W3["Lambda worker"]
+  W1 --&gt; S[("S3 — results")]
+  W2 --&gt; S
+  W3 --&gt; S
+  W1 --&gt; LOG[("Session log")]
+  W2 --&gt; LOG
+  W3 --&gt; LOG
+  LOG --&gt; POST["Lambda — ordered post"]</pre>
+<ul>
+<li><strong>Ordered pre/post</strong> — a single Lambda that runs the ordered phases, or a
+Step Functions <code>Map</code> with a <code>Parallel</code> state.</li>
+<li><strong>Concurrent execute</strong> — an SQS standard queue with many Lambda workers. The
+queue is the concurrency primitive.</li>
+<li><strong>Results</strong> — small results go straight into the <code>tool/result</code> event; large
+payloads go to S3 with a pointer in the event.</li>
+</ul>
+<h2>Classifying tools: what fits Lambda, what doesn&#39;t</h2>
+<p>Most agent tools are <em>boring</em> from a compute standpoint. &quot;Read a document from
+S3,&quot; &quot;parse this PDF,&quot; &quot;call this external API,&quot; &quot;query this database&quot; — these
+are <strong>I/O-bound, short, and stateless</strong>. They sit comfortably inside every
+Lambda limit, and they&#39;re the common case.</p>
+<p>Classify a tool along three axes, and the placement follows:</p>
+<table>
+<thead>
+<tr>
+<th>Tool class</th>
+<th>Examples</th>
+<th>Why it fits (or not)</th>
+<th>Where it runs</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>I/O-bound, stateless</strong></td>
+<td>read a doc, parse it, call an API, DB query</td>
+<td>waits on S3/HTTP, seconds, no state</td>
+<td><strong>Lambda, sync</strong></td>
+</tr>
+<tr>
+<td><strong>CPU-bound burst</strong></td>
+<td>parse a large PDF, resize images, compile code</td>
+<td>needs CPU but finishes in seconds</td>
+<td><strong>Lambda</strong> — CPU scales with memory (up to ~6 vCPU)</td>
+</tr>
+<tr>
+<td><strong>Long-running</strong></td>
+<td>crawl a site, batch-process a big file, score a model</td>
+<td>exceeds the 15-min cap</td>
+<td><strong>async job</strong> — enqueue, then notify on completion</td>
+</tr>
+<tr>
+<td><strong>Stateful / arbitrary compute</strong></td>
+<td>shell, filesystem, subprocess</td>
+<td>needs a real FS</td>
+<td><strong>Fargate</strong> — the sandbox seam</td>
+</tr>
+</tbody></table>
+<p>Lambda&#39;s hard limits are the only thing you&#39;re testing against:</p>
+<table>
+<thead>
+<tr>
+<th>Limit</th>
+<th>Value</th>
+<th>What it means for tools</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Timeout</td>
+<td>15 min</td>
+<td>long jobs must become async</td>
+</tr>
+<tr>
+<td>Memory (and CPU)</td>
+<td>10 GB → ~6 vCPU</td>
+<td>GPU or heavy multi-core work goes to Fargate/EC2</td>
+</tr>
+<tr>
+<td>Filesystem</td>
+<td><code>/tmp</code>, ephemeral, 10 GB</td>
+<td>documents live in S3; a real FS needs Fargate</td>
+</tr>
+</tbody></table>
+<pre class="mermaid">flowchart TD
+  T["tool call"] --&gt; D{"needs a real\nfilesystem / shell?"}
+  D --&gt;|"yes"| F["Fargate provider — sandbox seam"]
+  D --&gt;|"no"| R{"&gt; 15 min\nor GPU?"}
+  R --&gt;|"no"| L["Lambda — sync\n(I/O-bound or burst CPU)"]
+  R --&gt;|"&gt; 15 min"| A["async job\nenqueue → notify on completion"]
+  R --&gt;|"GPU / multi-core"| G["Fargate / EC2"]</pre>
+<p><strong>The point worth underlining:</strong> &quot;long-running&quot; doesn&#39;t push you back to a VM —
+it pushes you to <em>asynchrony</em>. The re-entrant driver already dispatches tools
+and re-enters when the result arrives; a tool that takes an hour simply
+produces its wake-up an hour later. The loop never blocks on a tool, so a slow
+tool is just a slow event, not a stuck process.</p>
+<h2>Idempotency and failure</h2>
+<p>SQS can deliver a message more than once. The workers must be idempotent:</p>
+<pre><code>worker(toolCallId):
+  Try:  PutItem(tool/result, toolCallId)
+        ConditionExpression: attribute_not_exists(toolCallId)
+        -&gt; we haven&#39;t done this before, run the tool
+  Catch ConditionalCheckFailed:
+        -&gt; already done, return the existing result
+</code></pre>
+<p>The same conditional-write trick as everywhere else: the log&#39;s uniqueness <em>is</em>
+the deduplication. A DLQ catches poison messages; a retry policy caps redrives.</p>
+<h2>The honest boundary: the sandbox seam</h2>
+<p>Here&#39;s where a VM genuinely helps: a tool that runs arbitrary shell commands,
+touches a filesystem, or spawns subprocesses.</p>
+<p>Lambda&#39;s filesystem is <code>/tmp</code>, 512 MB–10 GB, <strong>ephemeral</strong>. That&#39;s fine for
+many tools (HTTP calls, DB queries, API integrations — the majority of real
+agent tools). It is <em>not</em> fine for a general shell sandbox.</p>
+<p>But notice: <strong>the loop doesn&#39;t care.</strong> The loop calls a tool by name and gets a
+result. <em>Who</em> executes it is a swappable provider — the deepseek-harness calls
+this a &quot;capability seam&quot;:</p>
+<pre class="mermaid">flowchart LR
+  D["Driver"] --&gt;|"tool: run_shell"| REG["Tool registry"]
+  REG --&gt;|"provider: Fargate"| F["Fargate sandbox"]
+  REG --&gt;|"provider: Lambda"| L["Lambda (API-style tools)"]
+  F --&gt; S[("S3 — artifacts")]
+  L --&gt; S</pre>
+<ul>
+<li><strong>Lambda</strong> provider for stateless tools (API calls, lookups, transforms).</li>
+<li><strong>Fargate/ECS</strong> provider for shell, filesystem, and subprocess tools.</li>
+</ul>
+<p>The key claim of this guide: <strong>the sandbox being a VM does not make the loop a
+VM.</strong> The loop stays serverless; it just dispatches <code>run_shell</code> to a Fargate
+task and waits for the result event. This is the difference between &quot;the
+harness runs on a VM&quot; and &quot;one swappable capability runs on a VM.&quot;</p>
+<h2>Cold starts</h2>
+<p>The driver is on the hot path (every step), so it wants <strong>provisioned
+concurrency</strong> or a warm instance. Tool workers are parallel and
+latency-tolerant, so they&#39;re fine on <strong>on-demand</strong> scaling. Since LLM latency
+is measured in seconds and a Lambda cold start in tens of milliseconds, the
+cold-start concern is mostly theoretical on the driver path and irrelevant on
+the tool path.</p>
+<h3>AWS takeaway</h3>
+<blockquote>
+<p>Tools are a queue → worker → result pipeline with idempotency enforced by
+conditional writes. The <em>typical</em> tool — read a document, parse it, call an
+API — is I/O-bound, short, and stateless: pure Lambda, no caveats. The
+exceptions are a taxonomy, not a redesign: long-running tools become async
+jobs (the driver already re-enters, so &quot;slow&quot; just means &quot;wake me later&quot;),
+and only the stateful shell/filesystem case points at Fargate. A VM in one
+seam is not a VM in the loop.</p>
+</blockquote>
+
+
+  <nav class="pager" aria-label="chapter navigation">
+    <span><a href="04-the-driver.html">← The driver</a></span>
+    <span class="next"><a href="06-tradeoffs.html">Where it strains →</a></span>
+  </nav>
+</main>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: 'neutral',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+  });
+  mermaid.run({ querySelector: 'pre.mermaid' });
+</script>
+<script src="site.js"></script>
+</body>
+</html>

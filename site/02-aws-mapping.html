@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2. Mapping to AWS · Serverless Agent Harness</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="nav-link" href="index.html">← Contents</a>
+  <div class="brand">
+    <span>Serverless Agent Harness</span>
+    <h1>2. Mapping to AWS</h1>
+  </div>
+  <span class="count">2/6</span>
+</header>
+<main>
+<p>Here is the concept-to-service mapping, then the reference architecture that
+ties it together.</p>
+<h2>The mapping table</h2>
+<table>
+<thead>
+<tr>
+<th>Harness concept</th>
+<th>AWS service</th>
+<th>Why it fits</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>Session log</strong> (append-only <code>session/event</code>)</td>
+<td><strong>DynamoDB</strong></td>
+<td>Composite key <code>(sessionId, seq#)</code>. Append-only is enforced with conditional writes.</td>
+</tr>
+<tr>
+<td><strong>Inbox</strong> (queued, claimable work)</td>
+<td><strong>DynamoDB + SQS</strong></td>
+<td>The <em>queue</em> is a wake-up signal; the <em>claim</em> is a conditional write. SQS alone can&#39;t express reject/enter semantics.</td>
+</tr>
+<tr>
+<td><strong>Broadcast</strong> (<code>session/event</code> to listeners)</td>
+<td><strong>DynamoDB Streams → EventBridge</strong></td>
+<td>Every log append is a stream record; fan out to N consumers without coupling.</td>
+</tr>
+<tr>
+<td><strong>Driver loop</strong> (turn/step state machine)</td>
+<td><strong>Lambda (re-entrant)</strong></td>
+<td>One invocation = one transition of the state machine. State lives in DynamoDB, not RAM.</td>
+</tr>
+<tr>
+<td><strong>Hook waterfalls</strong> (<code>pre-step</code>, <code>request</code>, <code>stream</code>)</td>
+<td><strong>Lambda</strong></td>
+<td>An ordered plugin list iterated in one function; <code>next()</code> = pass the accumulator to the next handler.</td>
+</tr>
+<tr>
+<td><strong>Tool execution</strong> (pre → concurrent → post)</td>
+<td><strong>SQS + Lambda</strong></td>
+<td>Ordered pre/post wraps concurrent workers; DLQ for failures.</td>
+</tr>
+<tr>
+<td><strong>Tool results / files / large chunks</strong></td>
+<td><strong>S3</strong></td>
+<td>DynamoDB stores metadata + pointer; S3 stores bytes.</td>
+</tr>
+<tr>
+<td><strong>Streaming chunks</strong> (<code>assistant/chunk*</code>)</td>
+<td><strong>Lambda response streaming / WebSocket API</strong></td>
+<td>Chunked responses over WebSocket, or Lambda streaming responses.</td>
+</tr>
+<tr>
+<td><strong>Live status</strong> (<code>agent/status</code>)</td>
+<td><strong>DynamoDB + WebSocket</strong></td>
+<td>A &quot;live state&quot; table broadcast over the socket.</td>
+</tr>
+<tr>
+<td><strong>Filesystem / shell / subprocess</strong></td>
+<td><strong>Fargate / ECS</strong></td>
+<td>The <em>one</em> seam that doesn&#39;t fit Lambda. See <a href="05-tools-and-sandbox.html">doc 5</a>.</td>
+</tr>
+</tbody></table>
+<h2>The reference architecture</h2>
+<p>Same three planes as the README, now with the concrete data flow annotated:</p>
+<pre class="mermaid">flowchart TB
+  U["SDK / UI"] --&gt;|"1. enqueue input"| INBOX[("DynamoDB — Inbox")]
+  INBOX --&gt; STREAM["DynamoDB Streams"]
+  STREAM --&gt;|"2. wake-up"| DRIVER["Lambda — Driver"]
+  WAKE[("SQS — Wake queue")] --&gt;|"2b. wake-up"| DRIVER
+  DRIVER --&gt;|"3. claim (conditional write)"| INBOX
+  DRIVER --&gt;|"4. read / append"| LOG[("DynamoDB — Session log")]
+  DRIVER --&gt;|"5. request (streaming)"| MODEL["LLM provider"]
+  DRIVER --&gt;|"6. dispatch"| TQ[("SQS — Tool queue")]
+  TQ --&gt; TW["Lambda — Tool workers"]
+  TW --&gt;|"7. results"| S3[("S3 — Artifacts")]
+  TW --&gt;|"8. append events"| LOG
+  DRIVER --&gt;|"9. next wake-up"| WAKE
+  LOG --&gt; STREAM
+  LOG --&gt; EB["EventBridge"]
+  EB --&gt;|"session/event"| U</pre>
+<h3>How one step flows through it</h3>
+<ol>
+<li>A client enqueues a message into the <strong>inbox</strong> (DynamoDB).</li>
+<li>A stream record (or an explicit SQS wake-up) triggers the <strong>driver</strong> Lambda.</li>
+<li>The driver <strong>claims</strong> the input — a conditional write that only succeeds if
+the message is still <code>pending</code>.</li>
+<li>The driver <strong>reads the log</strong> to derive model history, and <strong>appends</strong> the
+step-start events.</li>
+<li>The driver <strong>calls the model</strong> (streaming chunks back as they arrive).</li>
+<li>If the model requests tools, the driver <strong>dispatches</strong> them to a tool queue.</li>
+<li>Tool workers run, writing large results to <strong>S3</strong>.</li>
+<li>Tool workers <strong>append</strong> <code>tool/result</code> events to the log.</li>
+<li>The driver <strong>enqueues the next wake-up</strong> and exits. It holds nothing.</li>
+</ol>
+<h3>What to notice</h3>
+<ul>
+<li><strong>Every arrow into the log is an append.</strong> No updates, no overwrites. The log
+is append-only, and that&#39;s the point.</li>
+<li><strong>The driver never talks to clients directly.</strong> Clients listen to the log&#39;s
+broadcast. The driver only reads and writes state.</li>
+<li><strong>The driver is triggered, not resident.</strong> It runs because a queue told it to,
+and it stops when its one transition is done.</li>
+</ul>
+<h3>AWS takeaway</h3>
+<blockquote>
+<p>This is a standard event-driven serverless topology — the kind you&#39;d build
+for any async job pipeline. The only thing that makes it an <em>agent harness</em>
+is the content of the events (user messages, assistant chunks, tool calls)
+and the rule that the log is the sole source of what the model sees.</p>
+</blockquote>
+
+
+  <nav class="pager" aria-label="chapter navigation">
+    <span><a href="01-the-loop.html">← The loop, distilled</a></span>
+    <span class="next"><a href="03-durable-state.html">Durable state →</a></span>
+  </nav>
+</main>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: 'neutral',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+  });
+  mermaid.run({ querySelector: 'pre.mermaid' });
+</script>
+<script src="site.js"></script>
+</body>
+</html>

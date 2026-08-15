@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1. The loop, distilled · Serverless Agent Harness</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="nav-link" href="index.html">← Contents</a>
+  <div class="brand">
+    <span>Serverless Agent Harness</span>
+    <h1>1. The loop, distilled</h1>
+  </div>
+  <span class="count">1/6</span>
+</header>
+<main>
+<p>Before mapping anything to AWS, we need to agree on what an agentic loop
+<em>actually is</em>. Strip away frameworks, plugins, and packaging, and it is
+surprisingly small.</p>
+<h2>The loop in one function</h2>
+<p>An agent loop is a function applied repeatedly to a growing log:</p>
+<pre><code>loop:
+  input = inbox.claim_next()          # nothing pending -&gt; stop (turn ends)
+  if input is None: return
+
+  ctx   = assemble(input, log)        # prompt + tool schemas + history
+  if pre_step(ctx).rejects: continue  # logged, but no step is spent
+
+  step  = call_model(ctx)             # assistant/chunk* -&gt; assistant/message
+  log.append(step)
+
+  if step.requests_tools:
+    results = run_tools(step.tool_calls)   # ordered pre -&gt; concurrent -&gt; post
+    log.append(results)
+    goto loop                              # tools owe another request
+  goto loop                                # next input
+</code></pre>
+<p>Every transition is a function of two things:</p>
+<ol>
+<li>the <strong>log</strong> (everything that has happened, appended and immutable), and</li>
+<li>the <strong>inbox</strong> (work that has been requested but not yet claimed).</li>
+</ol>
+<p>There is no hidden in-memory state. If you snapshot the log and the inbox, you
+can reconstruct exactly where the loop is and resume it from anywhere.</p>
+<h2>Step vs turn</h2>
+<p>Two words you&#39;ll see constantly, and they matter:</p>
+<ul>
+<li><strong>Step</strong> — one model request plus the tools it calls. The smallest unit of work.</li>
+<li><strong>Turn</strong> — zero or more steps. A turn opens before its first input is claimed
+and closes once nothing is owed (no tools pending, no next input).</li>
+</ul>
+<pre class="mermaid">flowchart LR
+  subgraph TURN["one turn"]
+    direction LR
+    I[input] --&gt; S1[step 1]
+    S1 --&gt; T1["tool calls"]
+    T1 --&gt; S2[step 2]
+    S2 --&gt; S3[step 3]
+  end
+  TURN --&gt; DONE[turn ends]</pre>
+<p>The important insight: <strong>a turn can contain zero steps.</strong> If input is claimed
+but rejected (or rewritten empty) before the model ever runs, the turn still
+closes and <em>logs the attempt</em>. Rejections are facts, and facts go in the log.</p>
+<h2>The state machine</h2>
+<p>If the loop is a function over a log, then the loop has a finite, enumerable
+set of states. This is the entire argument in one picture:</p>
+<pre class="mermaid">stateDiagram-v2
+  [*] --&gt; Idle
+  Idle --&gt; Claiming: inbox wake-up
+  Claiming --&gt; Idle: rejected / empty (logged)
+  Claiming --&gt; Assembling: input claimed
+  Assembling --&gt; Requesting: pre-step accepted
+  Requesting --&gt; Recording: model returned
+  Requesting --&gt; Error: request failed
+  Error --&gt; Assembling: retry / compact
+  Recording --&gt; Executing: tools requested
+  Recording --&gt; Idle: turn done
+  Executing --&gt; Assembling: tools owe a request
+  Executing --&gt; Idle: turn done</pre>
+<p>That&#39;s it. There is no &quot;while true with a socket open&quot; anywhere in the
+picture. <code>Idle</code> is not a thread parked in <code>sleep()</code> — it is simply <em>the absence
+of any wake-up in the queue</em>.</p>
+<h2>Why a VM is an accident, not a requirement</h2>
+<p>A VM-based harness holds all of this in one process because it&#39;s <em>convenient</em>:
+one memory space means one inbox, one event bus, one log in a variable. But
+that convenience is the whole reason such harnesses are hard to run in
+production — the loop&#39;s state dies with the process.</p>
+<p>An agent harness is, at its core, <strong>event sourcing</strong>:</p>
+<ul>
+<li>the <strong>source of truth</strong> is an append-only log,</li>
+<li>the <strong>driver</strong> is a projector that reads the log and decides the next event,</li>
+<li>the <strong>inbox</strong> is just a queue of unclaimed intentions.</li>
+</ul>
+<p>None of that needs a persistent process. What needs real compute — model calls
+and tool execution — is exactly the part that is naturally stateless.</p>
+<h3>AWS takeaway</h3>
+<blockquote>
+<p>If you already model systems as &quot;a stream of events, a projection, and a
+queue of work,&quot; then an agent harness is <em>that</em>, not a long-running service.
+DynamoDB is the projection, SQS/Streams are the queue, Lambda is the
+projector. The mental model you already have for serverless event processing
+<strong>is</strong> the mental model for an agent loop.</p>
+</blockquote>
+
+
+  <nav class="pager" aria-label="chapter navigation">
+    <span><a href="index.html">← Contents</a></span>
+    <span class="next"><a href="02-aws-mapping.html">Mapping to AWS →</a></span>
+  </nav>
+</main>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: 'neutral',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+  });
+  mermaid.run({ querySelector: 'pre.mermaid' });
+</script>
+<script src="site.js"></script>
+</body>
+</html>
