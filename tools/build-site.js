@@ -118,7 +118,10 @@ function page({ title, span, body, prev, next, count }) {
     <span>${escapeHtml(span || SITE_NAME)}</span>
     <h1>${escapeHtml(title)}</h1>
   </div>
-  <span class="count">${count || ''}</span>
+  <div class="topright">
+    <a class="play-link" href="tour.html">▶ play</a>
+    <span class="count">${count || ''}</span>
+  </div>
 </header>
 <main>
 ${body}

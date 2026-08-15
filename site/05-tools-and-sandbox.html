@@ -13,7 +13,10 @@
     <span>Serverless Agent Harness</span>
     <h1>5. Tools and the sandbox boundary</h1>
   </div>
-  <span class="count">5/6</span>
+  <div class="topright">
+    <a class="play-link" href="tour.html">▶ play</a>
+    <span class="count">5/6</span>
+  </div>
 </header>
 <main>
 <p>Tool execution is the part of the loop that <em>does things</em> — run shell, read
@@ -34,13 +37,11 @@ VM. It doesn&#39;t. But it <em>does</em> contain the one honest boundary of the 
   Q --&gt; W1["Lambda worker"]
   Q --&gt; W2["Lambda worker"]
   Q --&gt; W3["Lambda worker"]
-  W1 --&gt; S[("S3 — results")]
-  W2 --&gt; S
-  W3 --&gt; S
-  W1 --&gt; LOG[("Session log")]
-  W2 --&gt; LOG
-  W3 --&gt; LOG
-  LOG --&gt; POST["Lambda — ordered post"]</pre>
+  W1 --&gt; POST["Lambda — ordered post"]
+  W2 --&gt; POST
+  W3 --&gt; POST
+  POST --&gt; LOG[("Session log — tool/result")]
+  POST --&gt; S[("S3 — large payloads")]</pre>
 <ul>
 <li><strong>Ordered pre/post</strong> — a single Lambda that runs the ordered phases, or a
 Step Functions <code>Map</code> with a <code>Parallel</code> state.</li>

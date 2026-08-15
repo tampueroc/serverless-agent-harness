@@ -24,13 +24,11 @@ flowchart LR
   Q --> W1["Lambda worker"]
   Q --> W2["Lambda worker"]
   Q --> W3["Lambda worker"]
-  W1 --> S[("S3 — results")]
-  W2 --> S
-  W3 --> S
-  W1 --> LOG[("Session log")]
-  W2 --> LOG
-  W3 --> LOG
-  LOG --> POST["Lambda — ordered post"]
+  W1 --> POST["Lambda — ordered post"]
+  W2 --> POST
+  W3 --> POST
+  POST --> LOG[("Session log — tool/result")]
+  POST --> S[("S3 — large payloads")]
 ```
 
 - **Ordered pre/post** — a single Lambda that runs the ordered phases, or a

@@ -47,13 +47,15 @@ flowchart TB
 2. A stream record (or an explicit SQS wake-up) triggers the **driver** Lambda.
 3. The driver **claims** the input — a conditional write that only succeeds if
    the message is still `pending`.
-4. The driver **reads the log** to derive model history, and **appends** the
-   step-start events.
-5. The driver **calls the model** (streaming chunks back as they arrive).
-6. If the model requests tools, the driver **dispatches** them to a tool queue.
-7. Tool workers run, writing large results to **S3**.
-8. Tool workers **append** `tool/result` events to the log.
-9. The driver **enqueues the next wake-up** and exits. It holds nothing.
+4. The driver **assembles** the prompt (system sections + tool schemas) and
+   runs the **pre-step** hook, which may reject or rewrite the input.
+5. The driver **appends** `user/message` and **reads the log** to derive model
+   history.
+6. The driver **calls the model** (streaming chunks back as they arrive).
+7. If the model requests tools, the driver **dispatches** them to a tool queue.
+8. Tool workers run, writing large results to **S3**.
+9. Tool workers **append** `tool/result` events to the log.
+10. The driver **enqueues the next wake-up** and exits. It holds nothing.
 
 ### What to notice
 

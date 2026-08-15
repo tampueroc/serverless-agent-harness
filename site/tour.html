@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Play the loop · Serverless Agent Harness</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .tour-canvas { margin: 1.5rem 0 0.5rem; border: 1px solid var(--ink); background: var(--paper); }
+  .tour-canvas svg { display: block; width: 100%; height: auto; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 1rem 1.5rem; margin: 1rem 0 0; font-size: 0.78rem; color: var(--muted); }
+  .legend .dot { display: inline-block; width: 10px; height: 10px; margin-right: 0.35rem; border: 1px solid var(--ink); vertical-align: -1px; }
+  .legend .dot.state { background: var(--ink); }
+  .legend .dot.signal { background: #666; }
+  .legend .dot.compute { background: #ed7100; }
+
+  /* nodes */
+  .node .tile { fill: #fff; stroke: #111; stroke-width: 1; transition: stroke-width .2s ease; }
+  .node .tile.external { stroke-dasharray: 4 3; }
+  .node.glow .tile { stroke-width: 2.5; }
+  .node .halo {
+    fill: none; stroke: #111; stroke-width: 2; opacity: 0;
+    transform-box: fill-box; transform-origin: center;
+  }
+  .node.glow .halo { animation: haloPulse 0.9s ease-out; }
+  @keyframes haloPulse {
+    0%   { opacity: 0.5; transform: scale(1); }
+    100% { opacity: 0;   transform: scale(1.18); }
+  }
+  .plane-bar { rx: 3; }
+  .plane-state  { fill: #111; }
+  .plane-signal { fill: #666; }
+  .plane-compute{ fill: #ed7100; }
+  .node-label { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #111; }
+  .node-sub   { font: 400 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #666; }
+
+  /* edges */
+  .edge { stroke: #ddd; stroke-width: 2; fill: none; }
+  .edge-draw { stroke: #111; stroke-width: 2.5; fill: none; transition: stroke-dashoffset 0.7s ease; }
+  .edge-draw.lit { stroke-dashoffset: 0; }
+  .packet { fill: #111; stroke: #fff; stroke-width: 1.5; opacity: 0; }
+  .packet.on { opacity: 1; }
+
+  /* caption + controls */
+  .tour-controls { display: flex; align-items: center; gap: 0.5rem; margin: 1rem 0 0.25rem; }
+  .tour-controls button {
+    min-height: 34px; padding: 0.3rem 0.75rem;
+    border: 1px solid currentColor; border-radius: 0;
+    color: var(--ink); background: var(--paper);
+    font: 600 0.8rem ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    cursor: pointer;
+  }
+  .tour-controls button:hover { color: var(--paper); background: var(--ink); }
+  .tour-progress { margin-left: auto; color: var(--muted); font-size: 0.8rem; }
+  .tour-caption { margin: 0.5rem 0 0; min-height: 3em; color: var(--muted); }
+  .tour-caption b { color: var(--ink); }
+  .tour-example { margin: 1rem 0 0; padding: 0.5rem 0.7rem; border-left: 3px solid var(--ink); background: var(--light); font-size: 0.85rem; }
+  .tour-payload {
+    margin: 0.5rem 0 0; padding: 0.5rem 0.7rem;
+    border: 1px solid var(--line); background: #fafafa;
+    color: var(--ink); font-size: 0.82rem; overflow-x: auto; white-space: pre-wrap;
+  }
+  .loop-note { font: italic 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--muted); }
+
+  /* sticky readout — message + controls stay in the viewport */
+  .tour-readout {
+    position: sticky; bottom: 0; z-index: 10;
+    margin: 1.25rem 0 0; padding: 0.65rem 0.85rem 0.75rem;
+    border: 1px solid var(--ink);
+    background: var(--ink);
+    color: var(--paper);
+  }
+  .tour-readout .tour-controls { margin: 0; }
+  .tour-readout .tour-controls button {
+    color: var(--paper); background: transparent; border-color: #888;
+  }
+  .tour-readout .tour-controls button:hover {
+    color: var(--ink); background: var(--paper);
+  }
+  .tour-readout .tour-progress { color: #888; }
+  .tour-readout .tour-caption { margin: 0.55rem 0 0; min-height: 0; color: #a8a8a8; }
+  .tour-readout .tour-caption b { color: var(--paper); }
+  .tour-readout .tour-payload {
+    margin: 0.35rem 0 0; padding: 0;
+    border: 0; background: transparent;
+    color: var(--paper); font-size: 0.8rem;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .node.glow .halo { animation: none; }
+    .edge-draw { transition: none; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="nav-link" href="index.html">← Contents</a>
+  <div class="brand">
+    <span>Serverless Agent Harness</span>
+    <h1>Play the loop</h1>
+  </div>
+  <span class="count"></span>
+</header>
+
+<main>
+  <p>A packet follows one turn through the re-entrant loop — real AWS services,
+  no VM anywhere. The loop's memory is the <b>DynamoDB</b> log; the Lambda
+  driver wakes, acts, writes, and exits.</p>
+
+  <div class="tour-example">example — the user asks: <b>“Summarize the file report.pdf”</b></div>
+
+  <div class="legend" aria-hidden="true">
+    <span><i class="dot state"></i>state — the truth (log, artifacts)</span>
+    <span><i class="dot signal"></i>signal — wake-ups &amp; broadcast</span>
+    <span><i class="dot compute"></i>compute — ephemeral functions</span>
+  </div>
+
+  <div class="tour-canvas">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 640" role="img" aria-label="Animated serverless agent loop using AWS service icons">
+      <!-- NODES -->
+      <g class="node" id="node-client" transform="translate(70 140)">
+        <rect class="halo" x="-48" y="-34" width="96" height="68" rx="8"/>
+        <rect class="tile external" x="-44" y="-30" width="88" height="60" rx="6"/>
+        <text class="node-label" x="0" y="-2" text-anchor="middle">CLIENT</text>
+        <text class="node-sub" x="0" y="15" text-anchor="middle">SDK · UI</text>
+      </g>
+      <g class="node" id="node-apigw" transform="translate(235 140)">
+        <rect class="halo" x="-46" y="-52" width="92" height="104" rx="8"/>
+        <rect class="tile" x="-44" y="-50" width="88" height="100" rx="6"/>
+        <image href="assets/icons/AmazonAPIGateway.svg" x="-22" y="-40" width="44" height="44"/>
+        <text class="node-label" x="0" y="22" text-anchor="middle">API Gateway</text>
+        <text class="node-sub" x="0" y="37" text-anchor="middle">ingress</text>
+        <rect class="plane-bar plane-signal" x="-44" y="44" width="88" height="6"/>
+      </g>
+      <g class="node" id="node-ddb" transform="translate(400 140)">
+        <rect class="halo" x="-46" y="-52" width="92" height="104" rx="8"/>
+        <rect class="tile" x="-44" y="-50" width="88" height="100" rx="6"/>
+        <image href="assets/icons/AmazonDynamoDB.svg" x="-22" y="-40" width="44" height="44"/>
+        <text class="node-label" x="0" y="22" text-anchor="middle">DynamoDB</text>
+        <text class="node-sub" x="0" y="37" text-anchor="middle">log · inbox</text>
+        <rect class="plane-bar plane-state" x="-44" y="44" width="88" height="6"/>
+      </g>
+      <g class="node" id="node-lambda" transform="translate(565 140)">
+        <rect class="halo" x="-46" y="-52" width="92" height="104" rx="8"/>
+        <rect class="tile" x="-44" y="-50" width="88" height="100" rx="6"/>
+        <image href="assets/icons/AWSLambda.svg" x="-22" y="-40" width="44" height="44"/>
+        <text class="node-label" x="0" y="22" text-anchor="middle">Lambda</text>
+        <text class="node-sub" x="0" y="37" text-anchor="middle">driver</text>
+        <rect class="plane-bar plane-compute" x="-44" y="44" width="88" height="6"/>
+      </g>
+      <g class="node" id="node-bedrock" transform="translate(730 140)">
+        <rect class="halo" x="-46" y="-52" width="92" height="104" rx="8"/>
+        <rect class="tile" x="-44" y="-50" width="88" height="100" rx="6"/>
+        <image href="assets/icons/AmazonBedrock.svg" x="-22" y="-40" width="44" height="44"/>
+        <text class="node-label" x="0" y="22" text-anchor="middle">Bedrock</text>
+        <text class="node-sub" x="0" y="37" text-anchor="middle">LLM</text>
+        <rect class="plane-bar plane-compute" x="-44" y="44" width="88" height="6"/>
+      </g>
+      <g class="node" id="node-sqs" transform="translate(565 370)">
+        <rect class="halo" x="-46" y="-52" width="92" height="104" rx="8"/>
+        <rect class="tile" x="-44" y="-50" width="88" height="100" rx="6"/>
+        <image href="assets/icons/AmazonSimpleQueueService.svg" x="-22" y="-40" width="44" height="44"/>
+        <text class="node-label" x="0" y="22" text-anchor="middle">SQS</text>
+        <text class="node-sub" x="0" y="37" text-anchor="middle">tool queue</text>
+        <rect class="plane-bar plane-signal" x="-44" y="44" width="88" height="6"/>
+      </g>
+      <g class="node" id="node-toollambda" transform="translate(760 370)">
+        <rect class="halo" x="-46" y="-52" width="92" height="104" rx="8"/>
+        <rect class="tile" x="-44" y="-50" width="88" height="100" rx="6"/>
+        <image href="assets/icons/AWSLambda.svg" x="-22" y="-40" width="44" height="44"/>
+        <text class="node-label" x="0" y="22" text-anchor="middle">Lambda</text>
+        <text class="node-sub" x="0" y="37" text-anchor="middle">tool worker</text>
+        <rect class="plane-bar plane-compute" x="-44" y="44" width="88" height="6"/>
+      </g>
+      <g class="node" id="node-s3" transform="translate(925 370)">
+        <rect class="halo" x="-46" y="-52" width="92" height="104" rx="8"/>
+        <rect class="tile" x="-44" y="-50" width="88" height="100" rx="6"/>
+        <image href="assets/icons/AmazonSimpleStorageService.svg" x="-22" y="-40" width="44" height="44"/>
+        <text class="node-label" x="0" y="22" text-anchor="middle">S3</text>
+        <text class="node-sub" x="0" y="37" text-anchor="middle">artifacts</text>
+        <rect class="plane-bar plane-state" x="-44" y="44" width="88" height="6"/>
+      </g>
+      <g class="node" id="node-eventbridge" transform="translate(400 510)">
+        <rect class="halo" x="-46" y="-52" width="92" height="104" rx="8"/>
+        <rect class="tile" x="-44" y="-50" width="88" height="100" rx="6"/>
+        <image href="assets/icons/AmazonEventBridge.svg" x="-22" y="-40" width="44" height="44"/>
+        <text class="node-label" x="0" y="22" text-anchor="middle">EventBridge</text>
+        <text class="node-sub" x="0" y="37" text-anchor="middle">broadcast</text>
+        <rect class="plane-bar plane-signal" x="-44" y="44" width="88" height="6"/>
+      </g>
+
+      <!-- LEGS -->
+      <g class="leg" data-to="apigw" data-title="1 · the question" data-desc="The SDK sends the user's message to the API gateway." data-payload="> POST /followup — text: 'Summarize the file report.pdf'">
+        <path id="edge-0" class="edge" d="M 114 140 L 191 140"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 114 140 L 191 140"/>
+        <circle class="packet" r="6"><animateMotion dur="0.7s" begin="indefinite" fill="freeze" path="M 114 140 L 191 140"/></circle>
+      </g>
+      <g class="leg" data-to="ddb" data-title="2 · inbox write" data-desc="DynamoDB stores the message as a durable event — a fact." data-payload="> user/message { text: 'Summarize the file report.pdf' }">
+        <path id="edge-1" class="edge" d="M 279 140 L 356 140"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 279 140 L 356 140"/>
+        <circle class="packet" r="6"><animateMotion dur="0.7s" begin="indefinite" fill="freeze" path="M 279 140 L 356 140"/></circle>
+      </g>
+      <g class="leg" data-to="lambda" data-title="3 · claim + assemble" data-desc="A stream record wakes the driver; it claims the input, assembles the prompt, and passes the pre-step gate." data-payload="> turn/start → claim → assemble → agent/pre-step: enter">
+        <path id="edge-2" class="edge" d="M 444 140 L 521 140"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 444 140 L 521 140"/>
+        <circle class="packet" r="6"><animateMotion dur="0.7s" begin="indefinite" fill="freeze" path="M 444 140 L 521 140"/></circle>
+      </g>
+      <g class="leg" data-to="bedrock" data-title="4 · model call" data-desc="The driver appends the user/message, derives history from the log, and calls Bedrock." data-payload="> append user/message → derive history → request">
+        <path id="edge-3" class="edge" d="M 609 140 L 686 140"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 609 140 L 686 140"/>
+        <circle class="packet" r="6"><animateMotion dur="0.7s" begin="indefinite" fill="freeze" path="M 609 140 L 686 140"/></circle>
+      </g>
+      <g class="leg" data-to="lambda" data-title="5 · model replies" data-desc="Bedrock streams chunks back; the driver records them, then the final message — it wants to read the file first." data-payload="> assistant/chunk* → assistant/message { 'I need to read report.pdf' } → tool: read_file">
+        <path id="edge-3b" class="edge" d="M 686 140 C 686 200, 609 200, 609 140"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 686 140 C 686 200, 609 200, 609 140"/>
+        <circle class="packet" r="6"><animateMotion dur="0.7s" begin="indefinite" fill="freeze" path="M 686 140 C 686 200, 609 200, 609 140"/></circle>
+      </g>
+      <g class="leg" data-to="sqs" data-title="6 · dispatch" data-desc="The driver dispatches the requested tool to the queue." data-payload="> tool/call { name: read_file, path: 'report.pdf' }">
+        <path id="edge-4" class="edge" d="M 565 190 L 565 320"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 565 190 L 565 320"/>
+        <circle class="packet" r="6"><animateMotion dur="0.7s" begin="indefinite" fill="freeze" path="M 565 190 L 565 320"/></circle>
+      </g>
+      <g class="leg" data-to="toollambda" data-title="7 · execute" data-desc="The tool runs through its pipeline — ordered pre, concurrent execute, ordered post." data-payload="> pre-execute → execute { read_file } → post-execute">
+        <path id="edge-5" class="edge" d="M 609 370 L 716 370"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 609 370 L 716 370"/>
+        <circle class="packet" r="6"><animateMotion dur="0.7s" begin="indefinite" fill="freeze" path="M 609 370 L 716 370"/></circle>
+      </g>
+      <g class="leg" data-to="s3" data-title="8 · result → S3" data-desc="The file's text lands in S3; an event points at it." data-payload="> tool/result { s3://artifacts/result-123.txt }">
+        <path id="edge-6" class="edge" d="M 804 370 L 881 370"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 804 370 L 881 370"/>
+        <circle class="packet" r="6"><animateMotion dur="0.7s" begin="indefinite" fill="freeze" path="M 804 370 L 881 370"/></circle>
+      </g>
+      <g class="leg loopback" data-to="lambda" data-title="9 · re-enter" data-desc="The result wakes the driver, which calls the model again to compose the answer. No thread survives between steps." data-payload="> tool/result appended → next step → final assistant/message">
+        <path id="edge-7" class="edge" d="M 804 360 L 835 360 L 835 30 L 565 30 L 565 90"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 804 360 L 835 360 L 835 30 L 565 30 L 565 90"/>
+        <circle class="packet" r="6"><animateMotion dur="1.1s" begin="indefinite" fill="freeze" path="M 804 360 L 835 360 L 835 30 L 565 30 L 565 90"/></circle>
+      </g>
+      <g class="leg" data-to="eventbridge" data-title="10 · streams" data-desc="Every log append — chunks, messages, tool results — streams out as it happens." data-payload="> session/event { … } · every event, not just the end">
+        <path id="edge-8" class="edge" d="M 400 190 L 400 460"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 400 190 L 400 460"/>
+        <circle class="packet" r="6"><animateMotion dur="0.9s" begin="indefinite" fill="freeze" path="M 400 190 L 400 460"/></circle>
+      </g>
+      <g class="leg" data-to="client" data-title="11 · broadcast" data-desc="The SDK/UI has been watching live all along; the final answer is the last event. The turn closes." data-payload="> assistant: 'Q3 revenue grew 12%, driven by…'">
+        <path id="edge-9" class="edge" d="M 356 510 C 90 510, 50 340, 70 170"/>
+        <path class="edge-draw" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" d="M 356 510 C 90 510, 50 340, 70 170"/>
+        <circle class="packet" r="6"><animateMotion dur="0.9s" begin="indefinite" fill="freeze" path="M 356 510 C 90 510, 50 340, 70 170"/></circle>
+      </g>
+      <text class="loop-note" x="700" y="20" text-anchor="middle">re-enter — the loop lives in the log, no thread survives</text>
+    </svg>
+  </div>
+
+  <div class="tour-readout">
+    <div class="tour-controls">
+      <button type="button" class="tour-play">⏸ pause</button>
+      <button type="button" class="tour-restart">⟲ restart</button>
+      <button type="button" class="tour-prev" aria-label="Previous">←</button>
+      <button type="button" class="tour-next" aria-label="Next">→</button>
+      <span class="tour-progress"></span>
+    </div>
+    <p class="tour-caption"></p>
+    <pre class="tour-payload" aria-live="polite"></pre>
+  </div>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var legs = Array.prototype.slice.call(document.querySelectorAll('.leg'));
+  var caption = document.querySelector('.tour-caption');
+  var payloadEl = document.querySelector('.tour-payload');
+  var progress = document.querySelector('.tour-progress');
+  var playBtn = document.querySelector('.tour-play');
+  var i = 0, timer = null;
+  var DURATION = 2000;
+
+  function node(id) { return document.getElementById('node-' + id); }
+
+  function glow(id) {
+    var el = node(id);
+    if (!el) return;
+    el.classList.remove('glow');
+    try { el.getBBox(); } catch (e) {}
+    el.classList.add('glow');
+  }
+
+  function show(n) {
+    if (i >= 0 && i < legs.length) {
+      var prevPkt = legs[i].querySelector('.packet');
+      if (prevPkt) prevPkt.classList.remove('on');
+    }
+    i = n;
+    var leg = legs[i];
+    leg.querySelector('.edge-draw').classList.add('lit');
+    if (!reduce) {
+      var pkt = leg.querySelector('.packet');
+      pkt.classList.add('on');
+      pkt.querySelector('animateMotion').beginElement();
+    }
+    glow(leg.getAttribute('data-to'));
+    if (caption) caption.innerHTML = '<b>' + leg.getAttribute('data-title') + '.</b> ' + leg.getAttribute('data-desc');
+    if (payloadEl) payloadEl.textContent = leg.getAttribute('data-payload') || '';
+    if (progress) progress.textContent = (i + 1) + ' / ' + legs.length;
+  }
+
+  function reset() {
+    legs.forEach(function (leg) {
+      leg.querySelector('.edge-draw').classList.remove('lit');
+      leg.querySelector('.packet').classList.remove('on');
+    });
+    document.querySelectorAll('.node.glow').forEach(function (n) { n.classList.remove('glow'); });
+  }
+
+  function play() {
+    if (timer) return;
+    timer = setInterval(function () {
+      var next = (i + 1) % legs.length;
+      if (next === 0) reset();
+      show(next);
+    }, DURATION);
+    if (playBtn) playBtn.textContent = '⏸ pause';
+  }
+  function pause() {
+    clearInterval(timer); timer = null;
+    if (playBtn) playBtn.textContent = '▶ play';
+  }
+
+  if (playBtn) playBtn.addEventListener('click', function () { timer ? pause() : play(); });
+  document.querySelector('.tour-restart').addEventListener('click', function () { pause(); reset(); show(0); if (!reduce) play(); });
+  document.querySelector('.tour-prev').addEventListener('click', function () { pause(); show((i - 1 + legs.length) % legs.length); });
+  document.querySelector('.tour-next').addEventListener('click', function () { pause(); show((i + 1) % legs.length); });
+
+  if (reduce) {
+    legs.forEach(function (leg) { leg.querySelector('.edge-draw').classList.add('lit'); });
+    show(0); pause();
+    if (playBtn) playBtn.textContent = '▶ play';
+  } else {
+    show(0);
+    play();
+  }
+})();
+</script>
+</body>
+</html>

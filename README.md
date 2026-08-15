@@ -122,7 +122,8 @@ The diagrams are [Mermaid](https://mermaid.js.org/) and render natively on
 GitHub — no build step. If you want them locally, any Mermaid renderer works.
 
 A static HTML version of this guide lives in `site/` — build it with
-`npm run build:site`, then open `site/index.html`.
+`npm run build:site`, then open `site/index.html` (or `site/tour.html` for the
+animated loop, drawn with real AWS service icons).
 
 > **Scope note:** this guide is about the *harness* — the loop that decides
 > what to say and when to call tools. It is **not** about model inference,

@@ -13,7 +13,10 @@
     <span>Serverless Agent Harness</span>
     <h1>1. The loop, distilled</h1>
   </div>
-  <span class="count">1/6</span>
+  <div class="topright">
+    <a class="play-link" href="tour.html">▶ play</a>
+    <span class="count">1/6</span>
+  </div>
 </header>
 <main>
 <p>Before mapping anything to AWS, we need to agree on what an agentic loop
@@ -26,7 +29,7 @@ surprisingly small.</p>
   if input is None: return
 
   ctx   = assemble(input, log)        # prompt + tool schemas + history
-  if pre_step(ctx).rejects: continue  # logged, but no step is spent
+  if pre_step(ctx).rejects: return    # rejected: logged, no step — turn closes empty
 
   step  = call_model(ctx)             # assistant/chunk* -&gt; assistant/message
   log.append(step)

@@ -13,7 +13,10 @@
     <span>Serverless Agent Harness</span>
     <h1>2. Mapping to AWS</h1>
   </div>
-  <span class="count">2/6</span>
+  <div class="topright">
+    <a class="play-link" href="tour.html">▶ play</a>
+    <span class="count">2/6</span>
+  </div>
 </header>
 <main>
 <p>Here is the concept-to-service mapping, then the reference architecture that
@@ -102,8 +105,10 @@ ties it together.</p>
 <li>A stream record (or an explicit SQS wake-up) triggers the <strong>driver</strong> Lambda.</li>
 <li>The driver <strong>claims</strong> the input — a conditional write that only succeeds if
 the message is still <code>pending</code>.</li>
-<li>The driver <strong>reads the log</strong> to derive model history, and <strong>appends</strong> the
-step-start events.</li>
+<li>The driver <strong>assembles</strong> the prompt (system sections + tool schemas) and
+runs the <strong>pre-step</strong> hook, which may reject or rewrite the input.</li>
+<li>The driver <strong>appends</strong> <code>user/message</code> and <strong>reads the log</strong> to derive model
+history.</li>
 <li>The driver <strong>calls the model</strong> (streaming chunks back as they arrive).</li>
 <li>If the model requests tools, the driver <strong>dispatches</strong> them to a tool queue.</li>
 <li>Tool workers run, writing large results to <strong>S3</strong>.</li>

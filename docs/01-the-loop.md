@@ -14,7 +14,7 @@ loop:
   if input is None: return
 
   ctx   = assemble(input, log)        # prompt + tool schemas + history
-  if pre_step(ctx).rejects: continue  # logged, but no step is spent
+  if pre_step(ctx).rejects: return    # rejected: logged, no step — turn closes empty
 
   step  = call_model(ctx)             # assistant/chunk* -> assistant/message
   log.append(step)
